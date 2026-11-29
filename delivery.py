@@ -49,11 +49,11 @@ def retry_delay(response, attempt):
         return min(2 ** attempt, MAX_RATE_WAIT)
 
 
-def retry_get(url, *, purpose, **kwargs):
+def retry_get(url, *, purpose, allow_redirects=False, **kwargs):
     for attempt in range(ATTEMPTS):
         response = None
         try:
-            response = requests.get(url, timeout=(5, 25), allow_redirects=False, **kwargs)
+            response = requests.get(url, timeout=(5, 25), allow_redirects=allow_redirects, **kwargs)
         except requests.RequestException:
             if attempt == ATTEMPTS - 1:
                 raise SafeError(f"{purpose}: network request failed") from None

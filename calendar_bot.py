@@ -13,7 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 from datetime import date, datetime, timezone
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString
 from ftfy import fix_text
 
 from delivery import run_delivery, retry_get
@@ -90,6 +90,12 @@ def html_to_text(html: str) -> str:
     for tag in soup(["script", "style", "noscript", "head"]):
         tag.decompose()
 
+    # HTML source indentation is not a visible line break in a browser.
+    # Preserve explicit <br> and block breaks added below instead.
+    for node in soup.find_all(string=True):
+        if type(node) is NavigableString:
+            node.replace_with(re.sub(r"[ \t\r\f\v\n]+", " ", str(node)))
+
     for tag in soup.find_all(
         ["br", "p", "div", "li", "h1", "h2", "h3", "h4", "tr",
          "section", "article", "blockquote", "hr"]
@@ -133,7 +139,7 @@ def calendar_request(
     response = retry_get(
         CALENDAR_URL, params=params,
         headers={"User-Agent": "OrthodoxCalendarDiscordBot/4.0"},
-        purpose="Calendar source",
+        purpose="Calendar source", allow_redirects=True,
     )
     return html_to_text(decode_calendar(response.content, response.headers.get("Content-Type", "")))
 

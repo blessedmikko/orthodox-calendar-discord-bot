@@ -24,6 +24,12 @@ class TextTests(unittest.TestCase):
         self.assertEqual(html_to_text("<p><b>St</b>. John&nbsp;the <i>Baptist</i>,<br>Next</p>"),
                          "St. John the Baptist,\nNext")
 
+    def test_html_indentation_is_not_a_visible_line_break(self):
+        self.assertEqual(
+            html_to_text("<p>St. \n    John <b>the Baptist</b><br>Next</p><!-- hidden -->"),
+            "St. John the Baptist\nNext",
+        )
+
     def test_preserves_greek_and_cyrillic(self):
         text = "Ἅγιος · Святитель · Noël"
         self.assertEqual(html_to_text("<p>" + text + "</p>"), text)
