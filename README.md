@@ -1,37 +1,63 @@
 # Orthodox Calendar → Discord (10:00 UTC)
 
-Daily Old Style Orthodox commemorations, hymns, and Scripture readings from Holy Trinity Russian Orthodox Church (Baltimore). Uses the parish's documented [PHP calendar integration](https://www.holytrinityorthodox.com/htc/orthodox-calendar/for-webmasters/5-integration-with-php/), with `lives=1`, `trp=1`, `scripture=1`, `dt=1`, and `header=1`.
+Daily Old Style Orthodox calendar: major commemorations, readings, troparia and any kontakia supplied by the Holy Trinity Russian Orthodox Church calendar. No additional hosting required.
 
-## Setup
+## Configure
 
-1. Create a new GitHub repository and upload **all files**, retaining the `.github/workflows/daily-calendar.yml` folder hierarchy. Keep the repository's default branch active.
-2. In Discord, choose the target channel → **Edit Channel → Integrations → Webhooks** (or Server Settings → Integrations), create a webhook, and copy its URL. Keep this URL secret.
-3. In GitHub, go to **Settings → Secrets and variables → Actions → New repository secret**. Save the first server's full Discord URL as `DISCORD_WEBHOOK_URL` and the second as `DISCORD_WEBHOOK_URL_2`. Use repository secrets, not variables or environment secrets. Secret values are not displayed again after saving. Optional repository variables `DISCORD_ROLE_ID` and `DISCORD_ROLE_ID_2` enable the corresponding role ping.
-4. Open **Actions → Daily Orthodox Calendar → Run workflow**. Leave **send_to_discord** unchecked to preview. To post, check it and select `both`, `primary`, or `second` under the target dropdown. Select `second` to test only the second server. **A live test posts real messages.** A new run reads the repository's currently available secrets.
-5. Thereafter GitHub schedules a post each day at **10:00 UTC**, or as soon afterward as the scheduler actually starts. In British Summer Time this is **11:00 UK time**.
+Create one incoming Discord webhook per destination channel. In GitHub **Settings → Secrets and variables → Actions**, save repository secrets (not variables or environment secrets):
 
-## Behaviour
+| Secret | Purpose |
+|---|---|
+| DISCORD_WEBHOOK_URL | First server (primary) |
+| DISCORD_WEBHOOK_URL_2 | Second server (second) |
+| DISCORD_EXTRA_DESTINATIONS | Optional JSON array of additional destinations |
 
-- Uses the current **UTC calendar date**, sent explicitly to the calendar API, so its US host's date does not affect the result.
-- Requests **all listed saints**, the calendar header, **troparia** (and whatever additional hymn material the endpoint actually returns), and Scripture readings.
-- Includes both calendars' date information as supplied by the source. The heading uses the Gregorian date only; the service includes its own Gregorian/Julian display.
-- Preserves original wording but converts HTML to text. Long results are split into multiple messages under Discord's 2,000-character content limit.
-- Refuses to post obviously incomplete records; fetch errors fail the workflow.
-- Pings only the explicitly configured role, once per delivery. A missing role variable does not prevent delivery.
-- Scheduled runs target both servers. Missing, malformed, or duplicate selected webhooks are reported as failures; a valid destination still receives the calendar if the other fails. Logs include a per-server delivery summary and safe HTTP status codes, never webhook URLs. A failed delivery may be partial, so use the target selector for retries.
+Do not commit or share webhook URLs. GitHub hides stored values. Optional repository variables DISCORD_ROLE_ID and DISCORD_ROLE_ID_2 control one role mention per calendar. Invalid role IDs produce a warning and suppress the ping, not the calendar. Discord permissions and role mentionability still apply.
 
-## Important caveats
+For explicit destination verification, set repository variables DISCORD_GUILD_ID / DISCORD_CHANNEL_ID for the first server and DISCORD_GUILD_ID_2 / DISCORD_CHANNEL_ID_2 for the second. Copy the server and channel IDs with Discord Developer Mode enabled. The bot refuses to post if the expected IDs do not match. The public logs show only a destination fingerprint, not server/channel names or IDs.
 
-The official PHP endpoint documents troparia but does not guarantee a separate kontakion on every day. The script cannot add hymns absent from the source. Long days may generate several Discord messages. A failed run after some messages have already been sent can cause partial posts. `concurrency` prevents simultaneous workflow runs, **not** duplicates from subsequent manual runs; do not manually send twice for the same date. Scheduled GitHub Actions are **not punctuality guaranteed**, and may occasionally be delayed or skipped. There is no external persistent store to support exactly-once delivery.
+For further servers, set the optional DISCORD_EXTRA_DESTINATIONS secret to a JSON array like this (replace placeholders locally):
+```json
+[
+  {"name":"third","webhook":"https://discord.com/api/webhooks/ID/TOKEN","role_id":"","guild_id":"","channel_id":""}
+]
+```
+Use unique lowercase names and distinct webhook channels. The schedule targets both legacy destinations and all extras; `both` and `all` are synonyms. This supports ordinary incoming webhooks, not forum thread query URLs. Both legacy destinations are required when targeting all. Practical limits depend on API quotas and workflow duration.
+
+## Testing
+
+Open **Actions → Daily Orthodox Calendar → Run workflow**, on main.
+
+- To diagnose: check **Check webhooks only**, enter `second` (or `both`) as target, leave send unchecked. The bot verifies the URL and Discord metadata without posting or fetching the calendar. This checks authentication and destination, not permission to send actual messages.
+- To preview: leave send and diagnostics unchecked. The calendar is printed to the log, no messages posted.
+- To post: check **Actually send to Discord?**, enter `second`, `primary`, `both` or an extra destination name. Leave force unchecked. A blank date uses today's UTC date.
+- **Override duplicate protection** is only for intentional reposts after checking Discord. It may produce duplicates.
+
+The Actions summary and log contain individual results for each destination. If only one server fails, test that server alone.
+
+## Duplicate protection and reliability
+
+A dedicated branch, `calendar-delivery-state`, stores checkpoints keyed by date and hashed server/channel IDs. The posting job requires GitHub token contents-write access and must be able to update this branch. The code refuses to post without a writable checkpoint; do not delete or manually edit the branch. State is public metadata (date, hashed destination, payload digest and progress), not webhook credentials or calendar text.
+
+Each message is marked pending before sending and confirmed after Discord returns a message ID in the expected channel. Completed days are skipped. Definitively rejected messages can be retried from the last confirmed checkpoint; an uncertain network/server error or interruption blocks automatic reposting until you inspect the Discord channel. If the source changed after partial delivery, the bot also stops instead of mixing versions. Force deliberately starts a new delivery and may duplicate messages. This protects new deliveries; messages sent before checkpoints were introduced cannot be detected retroactively. No distributed system can promise exactly-once delivery here.
+
+Calendar and webhook lookups retry temporary failures with bounded backoff. Discord 429 responses honour the server's retry delay within a 60-second limit; ambiguous POST errors are not automatically retried. One destination's failure does not prevent other valid destinations from attempting delivery. GitHub scheduling is best-effort, not exact.
+
+## Source text
+
+The parish's [PHP integration documentation](https://www.holytrinityorthodox.com/htc/orthodox-calendar/for-webmasters/5-integration-with-php/) specifies Windows-1251 for its example, and lives=3 for major saints. The bot prefers valid UTF-8, then explicit charset declarations, then Windows-1251. It repairs common mojibake, HTML entities and spurious whitespace without general spellchecking or altering liturgical terminology. Genuine source typos can be corrected via reviewed exact string replacements in `text_corrections.json`; the default file is empty. Unrecoverable replacement characters cause a safe failure.
+
+The website may omit hymns or kontakia on particular dates; no hymns are invented.
 
 ## Development
 
 ```sh
 pip install -r requirements.txt
-python -m unittest -v test_chunks test_delivery
-python calendar_bot.py                  # local preview, no webhook needed
-python calendar_bot.py --date 2026-10-28
-DISCORD_WEBHOOK_URL='https://discord.com/api/webhooks/...' python calendar_bot.py --post --target primary
+python -m unittest discover -v
+python calendar_bot.py --date 2026-11-29
+python calendar_bot.py --diagnose --target second
 ```
+
+Diagnostics need the appropriate webhook environment variables. Live posting also needs GITHUB_REPOSITORY and GITHUB_TOKEN for the state branch. CI runs mocked tests without Discord or calendar calls.
 
 Source: https://www.holytrinityorthodox.com/htc/orthodox-calendar/

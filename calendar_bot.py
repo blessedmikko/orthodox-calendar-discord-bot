@@ -6,13 +6,17 @@ so that hymns cannot accidentally be appended to Scripture readings.
 """
 
 import argparse
-import os
+import json
 import re
-import time
+import unicodedata
+from functools import lru_cache
+from pathlib import Path
 from datetime import date, datetime, timezone
 
-import requests
 from bs4 import BeautifulSoup
+from ftfy import fix_text
+
+from delivery import run_delivery, retry_get
 
 CALENDAR_URL = "https://www.holytrinityorthodox.com/calendar/calendar.php"
 PUBLIC_URL = "https://www.holytrinityorthodox.com/htc/orthodox-calendar/"
@@ -21,24 +25,87 @@ COLOUR = 0x8C733B
 DESCRIPTION_LIMIT = 3500
 
 
+@lru_cache(maxsize=1)
+def source_corrections() -> dict[str, str]:
+    """Only explicitly reviewed literal corrections; no spellchecking."""
+    path = Path(__file__).with_name("text_corrections.json")
+    corrections = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if not isinstance(corrections, dict) or any(
+        not isinstance(k, str) or not k or not isinstance(v, str)
+        for k, v in corrections.items()
+    ):
+        raise ValueError("Invalid text_corrections.json")
+    return corrections
+
+
+def decode_calendar(raw: bytes, content_type: str = "") -> str:
+    """Prefer valid UTF-8, then explicit charset, then documented Windows-1251."""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        pass
+
+    charset = re.compile(r"""charset\s*=\s*["']?\s*([a-zA-Z0-9_-]+)""", re.I)
+    candidates = []
+    for declaration in (raw[:8192].decode("ascii", errors="ignore"), content_type):
+        match = charset.search(declaration)
+        if match:
+            encoding = match.group(1).lower()
+            # Generic ISO-8859-1 is often an HTTP default rather than a declaration.
+            if encoding not in ("iso-8859-1", "latin-1", "latin1"):
+                candidates.append(encoding)
+    candidates.extend(("windows-1251", "windows-1252"))
+    for encoding in dict.fromkeys(candidates):
+        try:
+            return raw.decode(encoding, errors="strict")
+        except (UnicodeDecodeError, LookupError):
+            continue
+    raise ValueError("Calendar source encoding could not be decoded safely.")
+
+
+def clean_source_text(text: str) -> str:
+    # Repair mojibake conservatively, retaining typography, ligatures and script.
+    text = fix_text(
+        text, unescape_html=False, uncurl_quotes=False,
+        fix_character_width=False, fix_latin_ligatures=False, normalization="NFC",
+    )
+    text = text.replace("\u00a0", " ").replace("\u202f", " ")
+    text = text.replace("\u200b", "").replace("\ufeff", "").replace("\u00ad", "")
+    text = "".join(
+        char for char in text
+        if unicodedata.category(char) != "Cc" or char in "\n\t\r"
+    )
+    text = re.sub(r"[ \t]+([,.;:!?])", r"\1", text)
+    for old, new in source_corrections().items():
+        text = text.replace(old, new)
+    if "\ufffd" in text:
+        raise ValueError("Calendar source contains an undecodable replacement character.")
+    return text
+
+
 def html_to_text(html: str) -> str:
     soup = BeautifulSoup(html, "html.parser")
-
-    for tag in soup(["script", "style", "noscript"]):
+    for tag in soup(["script", "style", "noscript", "head"]):
         tag.decompose()
 
     for tag in soup.find_all(
-        ["br", "p", "div", "li", "h1", "h2", "h3", "h4", "tr"]
+        ["br", "p", "div", "li", "h1", "h2", "h3", "h4", "tr",
+         "section", "article", "blockquote", "hr"]
     ):
-        tag.insert_before("\n")
-        if tag.name == "br":
+        if tag.name in ("br", "hr"):
             tag.replace_with("\n")
+        else:
+            tag.insert_before("\n")
+            tag.insert_after("\n")
+    for tag in soup.find_all(["td", "th"]):
+        tag.insert_after(" ")
 
-    lines = [
-        re.sub(r"[ \t\r\f\v]+", " ", line).strip()
-        for line in soup.get_text(" ", strip=False).splitlines()
-    ]
-
+    # Do not insert artificial spaces between inline tags and punctuation.
+    text = clean_source_text(soup.get_text("", strip=False))
+    lines = [re.sub(r"[ \t\r\f\v]+", " ", line).strip()
+             for line in text.splitlines()]
     return "\n".join(line for line in lines if line)
 
 
@@ -63,21 +130,12 @@ def calendar_request(
         "scripture": scripture,
     }
 
-    response = requests.get(
-        CALENDAR_URL,
-        params=params,
-        timeout=35,
-        headers={
-            "User-Agent": "OrthodoxCalendarDiscordBot/3.0"
-        },
+    response = retry_get(
+        CALENDAR_URL, params=params,
+        headers={"User-Agent": "OrthodoxCalendarDiscordBot/4.0"},
+        purpose="Calendar source",
     )
-
-    response.raise_for_status()
-    response.encoding = (
-        response.apparent_encoding or "windows-1251"
-    )
-
-    return html_to_text(response.text)
+    return html_to_text(decode_calendar(response.content, response.headers.get("Content-Type", "")))
 
 
 def fetch_calendar(day: date) -> tuple[str, str, str]:
@@ -100,6 +158,9 @@ def fetch_calendar(day: date) -> tuple[str, str, str]:
         trp=1,
     )
 
+    if any(re.search(r"(?:502 bad gateway|503 service unavailable|504 gateway timeout|access denied|cloudflare ray id)", section, re.I) for section in (commemorations, readings, hymns)):
+        raise ValueError("Calendar source returned an error page.")
+
     if len(commemorations) < 20:
         raise ValueError(
             "Calendar commemorations incomplete; refusing to post."
@@ -115,6 +176,8 @@ def fetch_calendar(day: date) -> tuple[str, str, str]:
             "Scripture readings missing; refusing to post."
         )
 
+    if not hymns.strip():
+        print("Warning: the source supplied no hymns for this date.")
     return commemorations, readings, hymns
 
 
@@ -233,7 +296,7 @@ def build_payloads(
 ) -> list[dict]:
 
     if role_id and not re.fullmatch(
-        r"\d{15,22}", role_id
+        r"[0-9]{15,22}", role_id
     ):
         raise ValueError(
             "DISCORD_ROLE_ID must be a numeric Discord role ID."
@@ -313,167 +376,33 @@ def build_payloads(
     return payloads
 
 
-def post_payloads(
-    webhook: str,
-    payloads: list[dict],
-    *,
-    label: str = "Discord",
-) -> None:
-
-    for idx, payload in enumerate(payloads, 1):
-
-        for attempt in range(4):
-
-            response = requests.post(
-                webhook,
-                params={"wait": "true"},
-                json=payload,
-                timeout=40,
-            )
-
-            if (
-                response.status_code == 429
-                and attempt < 3
-            ):
-                try:
-                    delay = float(
-                        response.json().get(
-                            "retry_after", 2
-                        )
-                    )
-                except (ValueError, TypeError):
-                    delay = 2
-
-                time.sleep(
-                    min(max(delay, 1), 30)
-                )
-                continue
-
-            response.raise_for_status()
-            break
-
-        print(
-            f"{label}: posted embed {idx}/{len(payloads)}"
-        )
-
-
-DESTINATIONS = [
-    ("primary", "DISCORD_WEBHOOK_URL", "DISCORD_ROLE_ID"),
-    ("second", "DISCORD_WEBHOOK_URL_2", "DISCORD_ROLE_ID_2"),
-]
-
-WEBHOOK_PATTERN = re.compile(
-    r"https://(?:discord\.com|discordapp\.com)/api/webhooks/"
-    r"\d{15,22}/[A-Za-z0-9._-]+(?:\?[^#\s]+)?"
-)
-
-
-def deliver_calendar(day: date, target: str = "both") -> None:
-    """Validate selected destinations, deliver independently, and fail visibly."""
-    selected = [
-        entry for entry in DESTINATIONS
-        if target == "both" or entry[0] == target
-    ]
-    if not selected:
-        raise ValueError("Unknown destination selection.")
-
-    ready = []
-    results = {}
-    seen_webhooks = set()
-
-    for label, webhook_key, role_key in selected:
-        webhook = os.environ.get(webhook_key, "").strip()
-        role_id = os.environ.get(role_key, "").strip()
-
-        if not webhook:
-            results[label] = f"FAILED: missing repository secret {webhook_key}"
-        elif not WEBHOOK_PATTERN.fullmatch(webhook):
-            results[label] = f"FAILED: invalid Discord webhook format in {webhook_key}"
-        elif role_id and not re.fullmatch(r"\d{15,22}", role_id):
-            results[label] = f"FAILED: invalid numeric role ID in {role_key}"
-        elif webhook.split("?", 1)[0] in seen_webhooks:
-            results[label] = f"FAILED: {webhook_key} duplicates another selected webhook"
-        else:
-            seen_webhooks.add(webhook.split("?", 1)[0])
-            ready.append((label, webhook, role_id))
-            print(f"{label}: webhook configured")
-            if role_id:
-                print(f"{label}: role notification configured")
-            else:
-                print(f"{label}: {role_key} not configured; posting without a role ping")
-            continue
-
-        print(f"::error::{label}: {results[label]}")
-
-    if ready:
-        # One calendar fetch for all valid destinations.
-        try:
-            commemorations, readings, hymns = fetch_calendar(day)
-        except Exception as exc:
-            # Do not expose exception text or credentials in logs.
-            for label, _, _ in ready:
-                results[label] = f"FAILED: calendar fetch ({type(exc).__name__})"
-        else:
-            for label, webhook, role_id in ready:
-                try:
-                    payloads = build_payloads(
-                        day, commemorations, readings, hymns, role_id
-                    )
-                    print(f"{label}: sending {len(payloads)} embed(s)")
-                    post_payloads(webhook, payloads, label=label)
-                    results[label] = f"SUCCESS: delivered {len(payloads)} embed(s)"
-                except requests.HTTPError as exc:
-                    status = exc.response.status_code if exc.response is not None else "unknown"
-                    results[label] = f"FAILED: Discord HTTP {status}; delivery may be partial"
-                except Exception as exc:
-                    # Never print exceptions that might contain webhook credentials.
-                    results[label] = f"FAILED: {type(exc).__name__}; delivery may be partial"
-
-    print("\nDelivery summary:")
-    failures = []
-    for label, _, _ in selected:
-        result = results[label]
-        print(f"{label}: {result}")
-        if result.startswith("FAILED"):
-            failures.append(label)
-    if failures:
-        raise RuntimeError("Calendar delivery failed for: " + ", ".join(failures))
-
-
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--date",
-        help="Gregorian date YYYY-MM-DD; default today UTC",
-    )
-    parser.add_argument(
-        "--post",
-        action="store_true",
-        help="Send to Discord; default is preview only",
-    )
-    parser.add_argument(
-        "--target",
-        choices=("both", "primary", "second"),
-        default="both",
-        help="Discord destination(s) for live delivery; default both",
-    )
+    parser.add_argument("--date", help="Gregorian YYYY-MM-DD; default today UTC")
+    parser.add_argument("--post", action="store_true", help="Send to Discord")
+    parser.add_argument("--diagnose", action="store_true",
+                        help="Check webhooks and destinations without posting")
+    parser.add_argument("--target", default="both",
+                        help="both/all, primary, second, or an extra destination name")
+    parser.add_argument("--force", action="store_true",
+                        help="Intentionally repost, overriding duplicate protection")
     args = parser.parse_args()
-    day = (
-        date.fromisoformat(args.date)
-        if args.date
-        else datetime.now(timezone.utc).date()
-    )
+    day = date.fromisoformat(args.date) if args.date else datetime.now(timezone.utc).date()
 
-    if args.post:
-        deliver_calendar(day, args.target)
+    if args.force and (not args.post or args.diagnose):
+        parser.error("--force requires live posting, not diagnostics")
+
+    if args.diagnose or args.post:
+        run_delivery(day, args.target, args.diagnose, args.force,
+                     fetch_calendar, build_payloads)
     else:
         commemorations, readings, hymns = fetch_calendar(day)
         payloads = build_payloads(day, commemorations, readings, hymns)
         print(f"{day}: {len(payloads)} embed(s).")
         print("PREVIEW ONLY — nothing posted, no role ping")
         for i, payload in enumerate(payloads, 1):
-            emb = payload["embeds"][0]
-            print(f"\n--- Embed {i}: {emb['title']} ---\n{emb['description']}")
+            embed = payload["embeds"][0]
+            print(f"\n--- Embed {i}: {embed['title']} ---\n{embed['description']}")
 
 
 if __name__ == "__main__":
