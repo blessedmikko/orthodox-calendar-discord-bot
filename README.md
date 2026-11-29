@@ -6,8 +6,8 @@ Daily Old Style Orthodox commemorations, hymns, and Scripture readings from Holy
 
 1. Create a new GitHub repository and upload **all files**, retaining the `.github/workflows/daily-calendar.yml` folder hierarchy. Keep the repository's default branch active.
 2. In Discord, choose the target channel → **Edit Channel → Integrations → Webhooks** (or Server Settings → Integrations), create a webhook, and copy its URL. Keep this URL secret.
-3. In GitHub, go to **Settings → Secrets and variables → Actions → New repository secret**. Name it exactly `DISCORD_WEBHOOK_URL` and paste the full Discord URL.
-4. Open **Actions → Daily Orthodox Calendar → Run workflow**. Leave **send_to_discord** unchecked to preview in the action log. Once verified, run again with it checked for a live test. **A live test posts real messages.**
+3. In GitHub, go to **Settings → Secrets and variables → Actions → New repository secret**. Save the first server's full Discord URL as `DISCORD_WEBHOOK_URL` and the second as `DISCORD_WEBHOOK_URL_2`. Use repository secrets, not variables or environment secrets. Secret values are not displayed again after saving. Optional repository variables `DISCORD_ROLE_ID` and `DISCORD_ROLE_ID_2` enable the corresponding role ping.
+4. Open **Actions → Daily Orthodox Calendar → Run workflow**. Leave **send_to_discord** unchecked to preview. To post, check it and select `both`, `primary`, or `second` under the target dropdown. Select `second` to test only the second server. **A live test posts real messages.** A new run reads the repository's currently available secrets.
 5. Thereafter GitHub schedules a post each day at **10:00 UTC**, or as soon afterward as the scheduler actually starts. In British Summer Time this is **11:00 UK time**.
 
 ## Behaviour
@@ -17,7 +17,8 @@ Daily Old Style Orthodox commemorations, hymns, and Scripture readings from Holy
 - Includes both calendars' date information as supplied by the source. The heading uses the Gregorian date only; the service includes its own Gregorian/Julian display.
 - Preserves original wording but converts HTML to text. Long results are split into multiple messages under Discord's 2,000-character content limit.
 - Refuses to post obviously incomplete records; fetch errors fail the workflow.
-- Disables mentions to avoid accidental pings.
+- Pings only the explicitly configured role, once per delivery. A missing role variable does not prevent delivery.
+- Scheduled runs target both servers. Missing, malformed, or duplicate selected webhooks are reported as failures; a valid destination still receives the calendar if the other fails. Logs include a per-server delivery summary and safe HTTP status codes, never webhook URLs. A failed delivery may be partial, so use the target selector for retries.
 
 ## Important caveats
 
@@ -27,10 +28,10 @@ The official PHP endpoint documents troparia but does not guarantee a separate k
 
 ```sh
 pip install -r requirements.txt
-python -m unittest discover -s tests
+python -m unittest -v test_chunks test_delivery
 python calendar_bot.py                  # local preview, no webhook needed
 python calendar_bot.py --date 2026-10-28
-DISCORD_WEBHOOK_URL='https://discord.com/api/webhooks/...' python calendar_bot.py --post
+DISCORD_WEBHOOK_URL='https://discord.com/api/webhooks/...' python calendar_bot.py --post --target primary
 ```
 
 Source: https://www.holytrinityorthodox.com/htc/orthodox-calendar/

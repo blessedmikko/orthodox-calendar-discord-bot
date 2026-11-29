@@ -316,6 +316,8 @@ def build_payloads(
 def post_payloads(
     webhook: str,
     payloads: list[dict],
+    *,
+    label: str = "Discord",
 ) -> None:
 
     for idx, payload in enumerate(payloads, 1):
@@ -351,80 +353,127 @@ def post_payloads(
             break
 
         print(
-            f"Posted embed {idx}/{len(payloads)}"
+            f"{label}: posted embed {idx}/{len(payloads)}"
         )
 
 
+DESTINATIONS = [
+    ("primary", "DISCORD_WEBHOOK_URL", "DISCORD_ROLE_ID"),
+    ("second", "DISCORD_WEBHOOK_URL_2", "DISCORD_ROLE_ID_2"),
+]
+
+WEBHOOK_PATTERN = re.compile(
+    r"https://(?:discord\.com|discordapp\.com)/api/webhooks/"
+    r"\d{15,22}/[A-Za-z0-9._-]+(?:\?[^#\s]+)?"
+)
+
+
+def deliver_calendar(day: date, target: str = "both") -> None:
+    """Validate selected destinations, deliver independently, and fail visibly."""
+    selected = [
+        entry for entry in DESTINATIONS
+        if target == "both" or entry[0] == target
+    ]
+    if not selected:
+        raise ValueError("Unknown destination selection.")
+
+    ready = []
+    results = {}
+    seen_webhooks = set()
+
+    for label, webhook_key, role_key in selected:
+        webhook = os.environ.get(webhook_key, "").strip()
+        role_id = os.environ.get(role_key, "").strip()
+
+        if not webhook:
+            results[label] = f"FAILED: missing repository secret {webhook_key}"
+        elif not WEBHOOK_PATTERN.fullmatch(webhook):
+            results[label] = f"FAILED: invalid Discord webhook format in {webhook_key}"
+        elif role_id and not re.fullmatch(r"\d{15,22}", role_id):
+            results[label] = f"FAILED: invalid numeric role ID in {role_key}"
+        elif webhook.split("?", 1)[0] in seen_webhooks:
+            results[label] = f"FAILED: {webhook_key} duplicates another selected webhook"
+        else:
+            seen_webhooks.add(webhook.split("?", 1)[0])
+            ready.append((label, webhook, role_id))
+            print(f"{label}: webhook configured")
+            if role_id:
+                print(f"{label}: role notification configured")
+            else:
+                print(f"{label}: {role_key} not configured; posting without a role ping")
+            continue
+
+        print(f"::error::{label}: {results[label]}")
+
+    if ready:
+        # One calendar fetch for all valid destinations.
+        try:
+            commemorations, readings, hymns = fetch_calendar(day)
+        except Exception as exc:
+            # Do not expose exception text or credentials in logs.
+            for label, _, _ in ready:
+                results[label] = f"FAILED: calendar fetch ({type(exc).__name__})"
+        else:
+            for label, webhook, role_id in ready:
+                try:
+                    payloads = build_payloads(
+                        day, commemorations, readings, hymns, role_id
+                    )
+                    print(f"{label}: sending {len(payloads)} embed(s)")
+                    post_payloads(webhook, payloads, label=label)
+                    results[label] = f"SUCCESS: delivered {len(payloads)} embed(s)"
+                except requests.HTTPError as exc:
+                    status = exc.response.status_code if exc.response is not None else "unknown"
+                    results[label] = f"FAILED: Discord HTTP {status}; delivery may be partial"
+                except Exception as exc:
+                    # Never print exceptions that might contain webhook credentials.
+                    results[label] = f"FAILED: {type(exc).__name__}; delivery may be partial"
+
+    print("\nDelivery summary:")
+    failures = []
+    for label, _, _ in selected:
+        result = results[label]
+        print(f"{label}: {result}")
+        if result.startswith("FAILED"):
+            failures.append(label)
+    if failures:
+        raise RuntimeError("Calendar delivery failed for: " + ", ".join(failures))
+
+
 def main() -> None:
-
     parser = argparse.ArgumentParser()
-
     parser.add_argument(
         "--date",
-        help=(
-            "Gregorian date YYYY-MM-DD; "
-            "default today UTC"
-        ),
+        help="Gregorian date YYYY-MM-DD; default today UTC",
     )
-
     parser.add_argument(
         "--post",
         action="store_true",
-        help=(
-            "Send to Discord; "
-            "default is preview only"
-        ),
+        help="Send to Discord; default is preview only",
     )
-
+    parser.add_argument(
+        "--target",
+        choices=("both", "primary", "second"),
+        default="both",
+        help="Discord destination(s) for live delivery; default both",
+    )
     args = parser.parse_args()
-
     day = (
         date.fromisoformat(args.date)
         if args.date
         else datetime.now(timezone.utc).date()
     )
 
-    commemorations, readings, hymns = fetch_calendar(day)
-
-    destinations = [
-        ("primary", "DISCORD_WEBHOOK_URL", "DISCORD_ROLE_ID"),
-        ("second", "DISCORD_WEBHOOK_URL_2", "DISCORD_ROLE_ID_2"),
-    ]
     if args.post:
-        failures = []
-        configured = 0
-        for label, webhook_key, role_key in destinations:
-            webhook = os.environ.get(webhook_key, "").strip()
-            if not webhook:
-                continue
-            configured += 1
-            if not webhook.startswith("https://discord.com/api/webhooks/"):
-                print(f"{label}: invalid webhook configuration")
-                failures.append(label)
-                continue
-            try:
-                payloads = build_payloads(
-                    day, commemorations, readings, hymns,
-                    os.environ.get(role_key, "").strip(),
-                )
-                print(f"{label}: sending {len(payloads)} embed(s)")
-                post_payloads(webhook, payloads)
-                print(f"{label}: complete")
-            except Exception as exc:
-                # Never log exception details that might reveal a credential.
-                print(f"{label}: failed ({type(exc).__name__})")
-                failures.append(label)
-        if configured == 0:
-            raise RuntimeError("No Discord webhook secrets configured.")
-        if failures:
-            raise RuntimeError("Calendar delivery failed for: " + ", ".join(failures))
+        deliver_calendar(day, args.target)
     else:
+        commemorations, readings, hymns = fetch_calendar(day)
         payloads = build_payloads(day, commemorations, readings, hymns)
         print(f"{day}: {len(payloads)} embed(s).")
         print("PREVIEW ONLY — nothing posted, no role ping")
         for i, payload in enumerate(payloads, 1):
             emb = payload["embeds"][0]
-            print(f"\\n--- Embed {i}: {emb['title']} ---\\n{emb['description']}")
+            print(f"\n--- Embed {i}: {emb['title']} ---\n{emb['description']}")
 
 
 if __name__ == "__main__":
