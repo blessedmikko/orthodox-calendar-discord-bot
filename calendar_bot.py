@@ -8,6 +8,7 @@ so that hymns cannot accidentally be appended to Scripture readings.
 import argparse
 import json
 import re
+import time
 import unicodedata
 from functools import lru_cache
 from pathlib import Path
@@ -382,6 +383,21 @@ def build_payloads(
     return payloads
 
 
+def scheduled_day():
+    """Use the actual UTC clock even for delayed and re-run jobs."""
+    now = datetime.now(timezone.utc)
+    target = now.replace(hour=10, minute=0, second=0, microsecond=0)
+    remaining = (target - now).total_seconds()
+    if 0 < remaining <= 180:
+        time.sleep(remaining)
+        now = datetime.now(timezone.utc)
+    if now.hour < 10:
+        print("Before 10:00 UTC. Skipping scheduled delivery.")
+        return None
+    print(f"Scheduled delivery check at {now.isoformat()}")
+    return now.date()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--date", help="Gregorian YYYY-MM-DD; default today UTC")
@@ -392,8 +408,17 @@ def main() -> None:
                         help="both/all, primary, second, or an extra destination name")
     parser.add_argument("--force", action="store_true",
                         help="Intentionally repost, overriding duplicate protection")
+    parser.add_argument("--scheduled", action="store_true",
+                        help="Apply the 10:00 UTC gate to scheduled posts")
     args = parser.parse_args()
-    day = date.fromisoformat(args.date) if args.date else datetime.now(timezone.utc).date()
+    if args.scheduled:
+        if not args.post or args.force or args.diagnose or args.date:
+            parser.error("--scheduled requires --post without --force, --diagnose or --date")
+        day = scheduled_day()
+        if day is None:
+            return
+    else:
+        day = date.fromisoformat(args.date) if args.date else datetime.now(timezone.utc).date()
 
     if args.force and (not args.post or args.diagnose):
         parser.error("--force requires live posting, not diagnostics")

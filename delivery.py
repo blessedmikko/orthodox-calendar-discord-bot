@@ -193,14 +193,17 @@ def post_one(webhook, payload, channel):
     raise PostError("Discord rate-limit attempts exhausted", definitive=True)
 
 
-def deliver_payloads(day, dest, key, channel, payloads, ledger, force=False):
-    digest = digest_json(payloads)
+def deliver_payloads(day, dest, key, channel, make_payloads, ledger, force=False):
     record, sha = ledger.load(day, key)
     if record and not force:
         if record["next"] == record["total"]:
             return f"SKIPPED: already delivered {record['total']} embed(s) for {day.isoformat()}"
         if record["pending"]:
             raise SafeError("an earlier message has an uncertain outcome; inspect Discord before an intentional force repost")
+
+    payloads = make_payloads()
+    digest = digest_json(payloads)
+    if record and not force and record["next"] > 0:
         if record["digest"] != digest or record["total"] != len(payloads):
             raise SafeError("calendar changed since a partial delivery; inspect Discord before an intentional force repost")
     else:
@@ -298,7 +301,6 @@ def run_delivery(day, target, diagnostic, force, fetch_calendar, build_payloads,
     if ready and not diagnostic:
         try:
             ledger = ledger_factory()
-            commemorations, readings, hymns = fetch_calendar(day)
         except (SafeError, StateError) as exc:
             for dest, _, _, _ in ready:
                 results[dest.name] = f"FAILED: {exc}"
@@ -306,10 +308,29 @@ def run_delivery(day, target, diagnostic, force, fetch_calendar, build_payloads,
             for dest, _, _, _ in ready:
                 results[dest.name] = f"FAILED: {type(exc).__name__} during calendar preparation"
         else:
+            calendar = None
+            preparation_error = None
+
+            def payloads_for(role):
+                nonlocal calendar, preparation_error
+                if preparation_error:
+                    raise preparation_error
+                if calendar is None:
+                    try:
+                        calendar = fetch_calendar(day)
+                    except SafeError as exc:
+                        preparation_error = exc
+                        raise
+                    except Exception as exc:
+                        preparation_error = SafeError(f"{type(exc).__name__} during calendar preparation")
+                        raise preparation_error from None
+                return build_payloads(day, *calendar, role)
+
             for dest, key, channel, role in ready:
                 try:
-                    payloads = build_payloads(day, commemorations, readings, hymns, role)
-                    results[dest.name] = deliver_payloads(day, dest, key, channel, payloads, ledger, force)
+                    results[dest.name] = deliver_payloads(
+                        day, dest, key, channel, lambda role=role: payloads_for(role), ledger, force
+                    )
                 except (SafeError, StateError) as exc:
                     results[dest.name] = f"FAILED: {exc}"
                 except Exception as exc:

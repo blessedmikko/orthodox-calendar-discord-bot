@@ -2,6 +2,12 @@
 
 Daily Old Style Orthodox calendar: major commemorations, readings, troparia and any kontakia supplied by the Holy Trinity Russian Orthodox Church calendar. No additional hosting required.
 
+## Timing
+
+The daily job starts setup at 09:57 UTC and waits until 10:00 UTC before contacting Discord. GitHub Actions can delay or drop scheduled events. Backup checks run at 13 minutes past each hour and at 10:37 UTC. Checks before 09:57 UTC exit without sending, even if a previous day's event arrives after midnight. Each eligible run uses the current UTC date and skips completed channels before fetching source text.
+
+If an entire UTC day is missed, use a manual run with the missing date after checking Discord. Manual runs bypass the clock and retain duplicate protection. A definitively rejected first message can be retried with corrected text. Once any message is confirmed, the rest must match the original calendar.
+
 ## Configure
 
 Create one incoming Discord webhook per destination channel. In GitHub **Settings → Secrets and variables → Actions**, save repository secrets (not variables or environment secrets):

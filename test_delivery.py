@@ -85,6 +85,34 @@ class DeliveryTests(unittest.TestCase):
         self.run_bot()
         self.assertEqual(self.post_mock.call_count, count)
         self.assertIn("SKIPPED: already delivered", self.out.getvalue())
+        self.fetch.assert_called_once_with(DAY)
+
+    def test_backup_only_posts_to_unfinished_channel(self):
+        self.config()
+        self.run_bot("primary")
+        self.post_mock.reset_mock()
+        self.run_bot()
+        self.assertEqual(self.post_mock.call_count, 3)
+        self.assertTrue(all(c.args[0] == SECOND for c in self.post_mock.call_args_list))
+
+    def test_first_rejected_message_allows_corrected_calendar(self):
+        self.config()
+        self.post_mock.side_effect = delivery.PostError("HTTP 400", definitive=True)
+        with self.assertRaises(RuntimeError):
+            self.run_bot("primary")
+        self.post_mock.side_effect = None
+        self.fetch.return_value = ("Corrected saints", *CALENDAR[1:])
+        self.run_bot("primary")
+        self.assertIn("SUCCESS: delivered", self.out.getvalue())
+
+    def test_source_outage_does_not_fail_completed_channel(self):
+        self.config()
+        self.run_bot("primary")
+        self.fetch.side_effect = delivery.SafeError("Calendar unavailable")
+        self.post_mock.reset_mock()
+        with self.assertRaisesRegex(RuntimeError, "failed for: second$"):
+            self.run_bot()
+        self.post_mock.assert_not_called()
 
     def test_missing_second_does_not_block_primary(self):
         os.environ["DISCORD_WEBHOOK_URL"] = FIRST

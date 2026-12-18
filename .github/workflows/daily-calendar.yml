@@ -2,7 +2,11 @@ name: Daily Orthodox Calendar
 
 on:
   schedule:
-    - cron: '0 10 * * *' # 10:00 UTC all year
+    # Start setup just before delivery. Recheck throughout the day in case
+    # GitHub delays or drops an event, including events queued overnight.
+    - cron: '57 9 * * *'
+    - cron: '13 * * * *'
+    - cron: '37 10 * * *'
   workflow_dispatch:
     inputs:
       send_to_discord:
@@ -75,7 +79,7 @@ jobs:
         run: |
           ARGS=()
           if [[ "$EVENT_NAME" == 'schedule' ]]; then
-            ARGS+=(--target both --post)
+            ARGS+=(--target both --post --scheduled)
           else
             ARGS+=(--target "${SELECTED_TARGET:-both}")
             if [[ "$DIAGNOSE" == 'true' ]]; then
